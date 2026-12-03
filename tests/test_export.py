@@ -218,11 +218,15 @@ async def test_bankid_login_flow(monkeypatch, capsys):
             return httpx.Response(200, json={}, headers={"set-cookie": "BRIDGE=b; Path=/"})
         if path == "/nnxapi/authorization/v1/tokens":
             cookie = req.headers.get("cookie", "")
-            if "NNX_SESSION_ID=tok" in cookie and "BRIDGE=b" in cookie:
+            if all(c in cookie for c in ("NNX_SESSION_ID=tok", "BRIDGE=b", "PAGE=p")):
                 return httpx.Response(201, json={"jwt": "j"})
             return httpx.Response(400, json={"code": "MISSING_COOKIE"})
         if path == "/nnxapi/authentication/v2/sessions/verify":
             return httpx.Response(200, json={"hasOnpremSession": True})
+        if path == "/loggain":
+            return httpx.Response(200, text="<html></html>", headers={"set-cookie": "PAGE=p; Path=/"})
+        if path == "/oversikt":
+            return httpx.Response(200, text='<script>x={\\"ntag\\":\\"abc-123\\"}</script>')
         if path == "/":
             return httpx.Response(200, text="")
         return httpx.Response(404)
@@ -246,3 +250,4 @@ async def test_bankid_login_flow(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Scanned; approve" in out and "Logged in." in out
     assert ("POST", "www.nordnet.se", "/nnxapi/authentication/v2/sessions") in seen
+    assert auth._ntag == "abc-123"                                   # read from the overview page

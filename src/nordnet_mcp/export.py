@@ -238,18 +238,26 @@ def mask(accno) -> str:
 _jar: httpx.Cookies | None = None   # cookies from the login, in memory only
 
 
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+
+
 def _code(r: httpx.Response) -> str:
-    """Nordnet's error code from a failed response, never anything else."""
+    """What a failed response says about itself: Nordnet's error code, or its
+    content type and length. Never body text or values."""
     try:
         body = r.json()
     except ValueError:
-        return ""
+        return f" ({r.headers.get('content-type', 'no content-type')}, {len(r.content)} bytes)"
     if isinstance(body, dict):
         code = body.get("code") or body.get("errorCode") or body.get("error")
         if isinstance(code, str) and len(code) <= 60:
             return f" ({code})"
         return f" (keys: {sorted(body)[:6]})"
     return ""
+
+
+def _cookie_names(jar: httpx.Cookies | None) -> str:
+    return ",".join(sorted({c.name for c in jar.jar})) if jar is not None else "none"
 
 
 BANKID = "https://api.prod.nntech.io/authentication/v1/methods/swedish-bankid/authentication-orders"
@@ -264,90 +272,101 @@ def _qr_text(data: str) -> str:
     return buf.getvalue()
 
 
-async def _bankid_session(market: str, order_reference: str) -> str:
-    """Exchange a completed BankID order for an NNX session cookie, as the
-    web login does (body from Nordnet's login bundle: SWEDISH_BANKID)."""
-    global _jar
-    www = f"https://www.nordnet.{market}"
-    async with net.client() as http:
-        (await http.get(f"{www}/next-external/csrf")).raise_for_status()
-        r = await http.post(
-            f"{www}/nnxapi/authentication/v2/sessions",
-            headers={"ntag": auth._ntag, "Origin": www, "Referer": f"{www}/", "User-Agent": "Mozilla/5.0"},
-            json={"authenticationProvider": "SWEDISH_BANKID", "countryCode": market.upper(),
-                  "swedishBankId": {"orderReference": order_reference}},
-        )
-        if r.status_code not in (200, 204):
-            raise ExportError(f"session creation failed: HTTP {r.status_code}")
-        token = r.cookies.get("NNX_SESSION_ID")
-        if not token:
-            raise ExportError("no session cookie after BankID login")
-        # the on-prem bridge, as auth._create_nnapi_session, but in this client
-        # so any cookie it sets stays in the jar (the browser keeps them all)
-        b = await http.post(
-            f"{www}/api/2/authentication/nnx-session/login",
-            headers={"Accept": "application/json", "client-id": "NEXT", "ntag": auth.NTAG_SENTINEL,
-                     "Origin": www, "Referer": f"{www}/", "User-Agent": "Mozilla/5.0"},
-            json={},
-        )
-        if b.status_code >= 400:
-            raise ExportError(f"session bridge failed: HTTP {b.status_code}{_code(b)}")
-        _jar = httpx.Cookies(http.cookies)
-    return token
+async def _bankid_order(http: httpx.AsyncClient, headers: dict) -> str | None:
+    """One BankID QR order: start, show the animated code, poll. Returns the
+    order reference when approved, None when the order ended unapproved."""
+    r = await http.post(f"{BANKID}?useCase=QR", headers=headers)
+    r.raise_for_status()
+    ref = r.json().get("orderReference")
+    if not ref:
+        raise ExportError("BankID start returned no orderReference")
+    tty, last_qr, said = sys.stdout.isatty(), None, False
+    while True:
+        p = await http.get(f"{BANKID}/{ref}", headers=headers)
+        p.raise_for_status()
+        d = p.json()
+        status, hint = d.get("status"), d.get("hintCode")
+        if status == "PENDING":
+            qr_data = d.get("qrData")
+            if hint == "outstandingTransaction" and qr_data and qr_data != last_qr:
+                last_qr = qr_data
+                if tty:
+                    sys.stdout.write("\x1b[H\x1b[2J")     # redraw in place: the code changes every second
+                print("Open the BankID app and scan (the code refreshes every second):\n")
+                print(_qr_text(qr_data), flush=True)
+            elif hint == "userSign" and not said:
+                said = True
+                print("Scanned; approve in the BankID app.", flush=True)
+            await asyncio.sleep(1)
+            continue
+        if status == "COMPLETE":
+            return ref
+        if status == "FAILED":
+            print(f"BankID order ended ({hint or 'failed'}).", flush=True)
+            return None
+        raise ExportError(f"unexpected BankID status {status!r}")
 
 
 async def login_bankid(client: NordnetClient, market: str) -> None:
-    """Mobile BankID on another device (QR), the flow of nordnet.se's login page."""
+    """Mobile BankID on another device (QR), as nordnet.se's login page does it.
+
+    One client and one cookie jar for the whole sequence, like a browser tab:
+    load the login page, run the BankID order, create the session
+    (SWEDISH_BANKID, body from Nordnet's login bundle), the on-prem bridge,
+    load the overview page (ntag), verify. The jar is kept in memory for the
+    JWT call and dropped at exit."""
+    global _jar
     if market != "se":
         raise ExportError("BankID login is Swedish only; use --login app for other markets")
     www = f"https://www.nordnet.{market}"
-    headers = {"Origin": www, "Referer": f"{www}/", "Accept": "application/json", "User-Agent": "Mozilla/5.0"}
-    tty = sys.stdout.isatty()
-    for attempt in range(3):
-        async with net.client() as http:
-            r = await http.post(f"{BANKID}?useCase=QR", headers=headers)
-            r.raise_for_status()
-            ref = r.json().get("orderReference")
-            if not ref:
-                raise ExportError("BankID start returned no orderReference")
-            last_qr, said = None, set()
-            while True:
-                p = await http.get(f"{BANKID}/{ref}", headers=headers)
-                p.raise_for_status()
-                d = p.json()
-                status, hint = d.get("status"), d.get("hintCode")
-                if status == "PENDING":
-                    qr_data = d.get("qrData")
-                    if hint == "outstandingTransaction" and qr_data and qr_data != last_qr:
-                        last_qr = qr_data
-                        if tty:
-                            sys.stdout.write("\x1b[H\x1b[2J")     # redraw in place: the code changes every second
-                        print("Open the BankID app and scan (the code refreshes every second):\n")
-                        print(_qr_text(qr_data), flush=True)
-                    elif hint == "userSign" and "sign" not in said:
-                        said.add("sign")
-                        print("Scanned; approve in the BankID app.", flush=True)
-                    await asyncio.sleep(1)
-                    continue
-                if status == "COMPLETE":
-                    break
-                if status == "FAILED":
-                    print(f"BankID order ended ({hint or 'failed'})." + (" New code:" if attempt < 2 else ""), flush=True)
-                    ref = None
-                    break
-                raise ExportError(f"unexpected BankID status {status!r}")
-        if ref:
-            token = await _bankid_session(market, ref)
-            if auth._ntag == auth.NTAG_SENTINEL:
-                with contextlib.suppress(Exception):
-                    auth._ntag = await auth._fetch_ntag(token) or auth.NTAG_SENTINEL
-            if not await auth._verify_session(token):
-                raise ExportError("BankID approved, but Nordnet reports no working session")
-            client.session_token = token
-            client.client_id = "NEXT"
-            print("Logged in.", flush=True)
-            return
-    raise ExportError("no BankID login after three orders")
+    api = {"Origin": www, "Referer": f"{www}/", "Accept": "application/json"}
+    async with net.client(follow_redirects=True,
+                          headers={"User-Agent": UA, "Accept-Language": "sv-SE,sv;q=0.9,en;q=0.8"}) as http:
+        (await http.get(f"{www}/loggain", headers={"Accept": "text/html"})).raise_for_status()
+        ref = None
+        for attempt in range(3):
+            ref = await _bankid_order(http, api)
+            if ref:
+                break
+            if attempt < 2:
+                print("New code:", flush=True)
+        if not ref:
+            raise ExportError("no BankID login after three orders")
+
+        (await http.get(f"{www}/next-external/csrf")).raise_for_status()
+        r = await http.post(
+            f"{www}/nnxapi/authentication/v2/sessions",
+            headers={**api, "ntag": auth._ntag},
+            json={"authenticationProvider": "SWEDISH_BANKID", "countryCode": market.upper(),
+                  "swedishBankId": {"orderReference": ref}},
+        )
+        if r.status_code not in (200, 204):
+            raise ExportError(f"session creation failed: HTTP {r.status_code}{_code(r)}")
+        token = r.cookies.get("NNX_SESSION_ID") or http.cookies.get("NNX_SESSION_ID")
+        if not token:
+            raise ExportError("no session cookie after BankID login")
+
+        b = await http.post(f"{www}/api/2/authentication/nnx-session/login",
+                            headers={**api, "client-id": "NEXT", "ntag": auth.NTAG_SENTINEL}, json={})
+        if b.status_code >= 400:
+            raise ExportError(f"session bridge failed: HTTP {b.status_code}{_code(b)}")
+
+        page = await http.get(f"{www}/oversikt", headers={"Accept": "text/html"})
+        page.raise_for_status()
+        m = auth.NTAG_RE.search(page.text)
+        if m:
+            auth._ntag = m.group(1)
+
+        v = await http.get(f"{www}/nnxapi/authentication/v2/sessions/verify",
+                           headers={**api, "client-id": "NEXT", "ntag": auth._ntag})
+        v.raise_for_status()
+        if not v.json().get("hasOnpremSession"):
+            raise ExportError("BankID approved, but Nordnet reports no working session")
+        _jar = httpx.Cookies(http.cookies)
+
+    client.session_token = token
+    client.client_id = "NEXT"
+    print("Logged in.", flush=True)
 
 
 async def login(client: NordnetClient, market: str) -> None:
@@ -380,13 +399,13 @@ async def login(client: NordnetClient, market: str) -> None:
 
 async def jwt(market: str, token: str) -> str:
     www = f"https://www.nordnet.{market}"
-    headers = {"Accept": "*/*", "Origin": www, "Referer": f"{www}/", "User-Agent": "Mozilla/5.0"}
+    headers = {"Accept": "*/*", "Origin": www, "Referer": f"{www}/", "User-Agent": UA}
     if _jar is None:
         headers["Cookie"] = f"NNX_SESSION_ID={token}"
     async with net.client(cookies=_jar) as http:
         r = await http.post(f"{www}/nnxapi/authorization/v1/tokens", headers=headers, json={})
         if r.status_code >= 400:
-            raise ExportError(f"token endpoint: HTTP {r.status_code}{_code(r)}")
+            raise ExportError(f"token endpoint: HTTP {r.status_code}{_code(r)}; cookies held: {_cookie_names(_jar)}")
         value = r.json().get("jwt")
     if not value:
         raise ExportError("token endpoint returned no jwt")
