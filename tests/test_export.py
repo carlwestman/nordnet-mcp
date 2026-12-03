@@ -215,7 +215,12 @@ async def test_bankid_login_flow(monkeypatch, capsys):
                             "swedishBankId": {"orderReference": "ref-1"}}
             return httpx.Response(200, headers={"set-cookie": "NNX_SESSION_ID=tok; Path=/"})
         if path == "/api/2/authentication/nnx-session/login":
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={}, headers={"set-cookie": "BRIDGE=b; Path=/"})
+        if path == "/nnxapi/authorization/v1/tokens":
+            cookie = req.headers.get("cookie", "")
+            if "NNX_SESSION_ID=tok" in cookie and "BRIDGE=b" in cookie:
+                return httpx.Response(201, json={"jwt": "j"})
+            return httpx.Response(400, json={"code": "MISSING_COOKIE"})
         if path == "/nnxapi/authentication/v2/sessions/verify":
             return httpx.Response(200, json={"hasOnpremSession": True})
         if path == "/":
@@ -233,6 +238,7 @@ async def test_bankid_login_flow(monkeypatch, capsys):
         client = NordnetClient(session_token=None, host="public.nordnet.se")
         auth.configure(client, host="public.nordnet.se")
         await export.login_bankid(client, "se")
+        assert await export.jwt("se", client.session_token) == "j"   # the jar carries the bridge cookie
         await client.close()
     finally:
         net.disable()

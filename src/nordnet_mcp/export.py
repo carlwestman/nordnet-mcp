@@ -235,6 +235,23 @@ def mask(accno) -> str:
 # network
 
 
+_jar: httpx.Cookies | None = None   # cookies from the login, in memory only
+
+
+def _code(r: httpx.Response) -> str:
+    """Nordnet's error code from a failed response, never anything else."""
+    try:
+        body = r.json()
+    except ValueError:
+        return ""
+    if isinstance(body, dict):
+        code = body.get("code") or body.get("errorCode") or body.get("error")
+        if isinstance(code, str) and len(code) <= 60:
+            return f" ({code})"
+        return f" (keys: {sorted(body)[:6]})"
+    return ""
+
+
 BANKID = "https://api.prod.nntech.io/authentication/v1/methods/swedish-bankid/authentication-orders"
 
 
@@ -250,6 +267,7 @@ def _qr_text(data: str) -> str:
 async def _bankid_session(market: str, order_reference: str) -> str:
     """Exchange a completed BankID order for an NNX session cookie, as the
     web login does (body from Nordnet's login bundle: SWEDISH_BANKID)."""
+    global _jar
     www = f"https://www.nordnet.{market}"
     async with net.client() as http:
         (await http.get(f"{www}/next-external/csrf")).raise_for_status()
@@ -262,8 +280,19 @@ async def _bankid_session(market: str, order_reference: str) -> str:
         if r.status_code not in (200, 204):
             raise ExportError(f"session creation failed: HTTP {r.status_code}")
         token = r.cookies.get("NNX_SESSION_ID")
-    if not token:
-        raise ExportError("no session cookie after BankID login")
+        if not token:
+            raise ExportError("no session cookie after BankID login")
+        # the on-prem bridge, as auth._create_nnapi_session, but in this client
+        # so any cookie it sets stays in the jar (the browser keeps them all)
+        b = await http.post(
+            f"{www}/api/2/authentication/nnx-session/login",
+            headers={"Accept": "application/json", "client-id": "NEXT", "ntag": auth.NTAG_SENTINEL,
+                     "Origin": www, "Referer": f"{www}/", "User-Agent": "Mozilla/5.0"},
+            json={},
+        )
+        if b.status_code >= 400:
+            raise ExportError(f"session bridge failed: HTTP {b.status_code}{_code(b)}")
+        _jar = httpx.Cookies(http.cookies)
     return token
 
 
@@ -309,9 +338,6 @@ async def login_bankid(client: NordnetClient, market: str) -> None:
                 raise ExportError(f"unexpected BankID status {status!r}")
         if ref:
             token = await _bankid_session(market, ref)
-            # same bridge and check as the app login (see auth.py)
-            with contextlib.suppress(Exception):
-                await auth._create_nnapi_session(token)
             if auth._ntag == auth.NTAG_SENTINEL:
                 with contextlib.suppress(Exception):
                     auth._ntag = await auth._fetch_ntag(token) or auth.NTAG_SENTINEL
@@ -354,15 +380,13 @@ async def login(client: NordnetClient, market: str) -> None:
 
 async def jwt(market: str, token: str) -> str:
     www = f"https://www.nordnet.{market}"
-    async with net.client() as http:
-        r = await http.post(
-            f"{www}/nnxapi/authorization/v1/tokens",
-            headers={"Accept": "*/*", "Content-Type": "application/json", "Origin": www,
-                     "Referer": f"{www}/", "User-Agent": "Mozilla/5.0",
-                     "Cookie": f"NNX_SESSION_ID={token}"},
-            json={},
-        )
-        r.raise_for_status()
+    headers = {"Accept": "*/*", "Origin": www, "Referer": f"{www}/", "User-Agent": "Mozilla/5.0"}
+    if _jar is None:
+        headers["Cookie"] = f"NNX_SESSION_ID={token}"
+    async with net.client(cookies=_jar) as http:
+        r = await http.post(f"{www}/nnxapi/authorization/v1/tokens", headers=headers, json={})
+        if r.status_code >= 400:
+            raise ExportError(f"token endpoint: HTTP {r.status_code}{_code(r)}")
         value = r.json().get("jwt")
     if not value:
         raise ExportError("token endpoint returned no jwt")
@@ -442,7 +466,9 @@ async def run(args) -> int:
                 line += f"  {len(snapshots[str(accno)]):3} positions"
             print(line, flush=True)
     finally:
+        global _jar
         client.session_token = None
+        _jar = None
         await client.close()
         net.disable()
 
