@@ -253,7 +253,10 @@ uv run nordnet-export --out ./exports/full --full
 uv run nordnet-export --out ./exports/2026-12-04 --after-latest-in ./exports   # 35-day overlap with the last export
 ```
 
-It shows a QR code in the terminal; scan it with the Nordnet app. Then it
+It shows a QR code in the terminal. By default (`--login bankid`, Sweden) it is
+Mobile BankID's animated code, redrawn every second: scan it with the BankID
+app, as on nordnet.se's login page. `--login app` uses the Nordnet-app QR
+(LUNA) instead. Then it
 fetches every account's transactions (from Nordnet's
 `transaction-and-notes/v2/transactions/page`, the endpoint behind the web's
 Transaktioner page) and every depot's positions, writes:

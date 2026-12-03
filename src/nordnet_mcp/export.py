@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import csv
 import datetime as dt
 import io
@@ -52,7 +53,10 @@ def _public(market: str) -> str:
 def allowlist(market: str) -> list[net.Rule]:
     www, pub = _www(market), _public(market)
     return [
-        # QR login (LUNA), as in auth.py
+        # Mobile BankID (QR), as on nordnet.se's login page
+        ("POST", NNTECH, r"/authentication/v1/methods/swedish-bankid/authentication-orders"),
+        ("GET", NNTECH, r"/authentication/v1/methods/swedish-bankid/authentication-orders/[0-9A-Za-z-]+"),
+        # Nordnet-app QR login (LUNA), as in auth.py
         ("GET", NNTECH, r"/authentication/v1/methods/luna/start"),
         ("POST", NNTECH, r"/authentication/v1/methods/luna/poll"),
         ("GET", www, r"/next-external/csrf"),
@@ -231,6 +235,95 @@ def mask(accno) -> str:
 # network
 
 
+BANKID = "https://api.prod.nntech.io/authentication/v1/methods/swedish-bankid/authentication-orders"
+
+
+def _qr_text(data: str) -> str:
+    qr = qrcode.QRCode(border=2)
+    qr.add_data(data)
+    qr.make(fit=True)
+    buf = io.StringIO()
+    qr.print_ascii(out=buf, invert=True)
+    return buf.getvalue()
+
+
+async def _bankid_session(market: str, order_reference: str) -> str:
+    """Exchange a completed BankID order for an NNX session cookie, as the
+    web login does (body from Nordnet's login bundle: SWEDISH_BANKID)."""
+    www = f"https://www.nordnet.{market}"
+    async with net.client() as http:
+        (await http.get(f"{www}/next-external/csrf")).raise_for_status()
+        r = await http.post(
+            f"{www}/nnxapi/authentication/v2/sessions",
+            headers={"ntag": auth._ntag, "Origin": www, "Referer": f"{www}/", "User-Agent": "Mozilla/5.0"},
+            json={"authenticationProvider": "SWEDISH_BANKID", "countryCode": market.upper(),
+                  "swedishBankId": {"orderReference": order_reference}},
+        )
+        if r.status_code not in (200, 204):
+            raise ExportError(f"session creation failed: HTTP {r.status_code}")
+        token = r.cookies.get("NNX_SESSION_ID")
+    if not token:
+        raise ExportError("no session cookie after BankID login")
+    return token
+
+
+async def login_bankid(client: NordnetClient, market: str) -> None:
+    """Mobile BankID on another device (QR), the flow of nordnet.se's login page."""
+    if market != "se":
+        raise ExportError("BankID login is Swedish only; use --login app for other markets")
+    www = f"https://www.nordnet.{market}"
+    headers = {"Origin": www, "Referer": f"{www}/", "Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+    tty = sys.stdout.isatty()
+    for attempt in range(3):
+        async with net.client() as http:
+            r = await http.post(f"{BANKID}?useCase=QR", headers=headers)
+            r.raise_for_status()
+            ref = r.json().get("orderReference")
+            if not ref:
+                raise ExportError("BankID start returned no orderReference")
+            last_qr, said = None, set()
+            while True:
+                p = await http.get(f"{BANKID}/{ref}", headers=headers)
+                p.raise_for_status()
+                d = p.json()
+                status, hint = d.get("status"), d.get("hintCode")
+                if status == "PENDING":
+                    qr_data = d.get("qrData")
+                    if hint == "outstandingTransaction" and qr_data and qr_data != last_qr:
+                        last_qr = qr_data
+                        if tty:
+                            sys.stdout.write("\x1b[H\x1b[2J")     # redraw in place: the code changes every second
+                        print("Open the BankID app and scan (the code refreshes every second):\n")
+                        print(_qr_text(qr_data), flush=True)
+                    elif hint == "userSign" and "sign" not in said:
+                        said.add("sign")
+                        print("Scanned; approve in the BankID app.", flush=True)
+                    await asyncio.sleep(1)
+                    continue
+                if status == "COMPLETE":
+                    break
+                if status == "FAILED":
+                    print(f"BankID order ended ({hint or 'failed'})." + (" New code:" if attempt < 2 else ""), flush=True)
+                    ref = None
+                    break
+                raise ExportError(f"unexpected BankID status {status!r}")
+        if ref:
+            token = await _bankid_session(market, ref)
+            # same bridge and check as the app login (see auth.py)
+            with contextlib.suppress(Exception):
+                await auth._create_nnapi_session(token)
+            if auth._ntag == auth.NTAG_SENTINEL:
+                with contextlib.suppress(Exception):
+                    auth._ntag = await auth._fetch_ntag(token) or auth.NTAG_SENTINEL
+            if not await auth._verify_session(token):
+                raise ExportError("BankID approved, but Nordnet reports no working session")
+            client.session_token = token
+            client.client_id = "NEXT"
+            print("Logged in.", flush=True)
+            return
+    raise ExportError("no BankID login after three orders")
+
+
 async def login(client: NordnetClient, market: str) -> None:
     for attempt in range(3):
         order = await auth._start_order()
@@ -326,7 +419,7 @@ async def run(args) -> int:
     client = NordnetClient(session_token=None, host=args.host)
     auth.configure(client, host=args.host)
     try:
-        await login(client, market)
+        await (login_bankid if args.login == "bankid" else login)(client, market)
         accounts = await client.get("/accounts", params={"include_credit_accounts": "true"})
         if not isinstance(accounts, list) or not accounts:
             raise ExportError("no accounts returned")
@@ -373,6 +466,8 @@ def parse_args(argv=None):
     p.add_argument("--overlap-days", type=int, default=35)
     p.add_argument("--host", default=os.environ.get("NORDNET_HOST", "public.nordnet.se"))
     p.add_argument("--locale", default="sv-SE")
+    p.add_argument("--login", choices=("bankid", "app"), default="bankid",
+                   help="bankid: Mobile BankID QR (default, Sweden); app: Nordnet-app QR (LUNA)")
     args = p.parse_args(argv)
     chosen = sum(bool(x) for x in (args.start, args.full, args.after_latest_in))
     if chosen != 1:

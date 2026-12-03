@@ -183,3 +183,60 @@ def test_window_options(tmp_path):
         export.parse_args(["--out", str(tmp_path), "--full", "--from", "2026-01-01"])
     a = export.parse_args(["--out", str(tmp_path), "--from", "2026-11-01", "--to", "2026-12-01"])
     assert a.start == dt.date(2026, 11, 1)
+
+
+@pytest.mark.asyncio
+async def test_bankid_login_flow(monkeypatch, capsys):
+    """Start -> PENDING (QR) -> PENDING (userSign) -> COMPLETE -> session -> bridge -> verify."""
+    from nordnet_mcp import auth
+    from nordnet_mcp.client import NordnetClient
+
+    polls = iter([
+        {"status": "PENDING", "hintCode": "outstandingTransaction", "qrData": "bankid.a.0.b"},
+        {"status": "PENDING", "hintCode": "outstandingTransaction", "qrData": "bankid.a.1.c"},
+        {"status": "PENDING", "hintCode": "userSign"},
+        {"status": "COMPLETE"},
+    ])
+    seen = []
+
+    def handler(req: httpx.Request):
+        seen.append((req.method, req.url.host, req.url.path))
+        path = req.url.path
+        if path.endswith("/authentication-orders"):
+            assert req.url.params["useCase"] == "QR"
+            return httpx.Response(200, json={"orderReference": "ref-1"})
+        if path.endswith("/authentication-orders/ref-1"):
+            return httpx.Response(200, json=next(polls))
+        if path == "/next-external/csrf":
+            return httpx.Response(200, headers={"set-cookie": "_csrf=x; Path=/"})
+        if path == "/nnxapi/authentication/v2/sessions":
+            body = __import__("json").loads(req.content)
+            assert body == {"authenticationProvider": "SWEDISH_BANKID", "countryCode": "SE",
+                            "swedishBankId": {"orderReference": "ref-1"}}
+            return httpx.Response(200, headers={"set-cookie": "NNX_SESSION_ID=tok; Path=/"})
+        if path == "/api/2/authentication/nnx-session/login":
+            return httpx.Response(200, json={})
+        if path == "/nnxapi/authentication/v2/sessions/verify":
+            return httpx.Response(200, json={"hasOnpremSession": True})
+        if path == "/":
+            return httpx.Response(200, text="")
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_client = net.client
+    monkeypatch.setattr(net, "client", lambda **kw: real_client(transport=transport, **kw))
+    async def no_sleep(_): return None
+    monkeypatch.setattr(export.asyncio, "sleep", no_sleep)
+
+    net.enforce(export.allowlist("se"))
+    try:
+        client = NordnetClient(session_token=None, host="public.nordnet.se")
+        auth.configure(client, host="public.nordnet.se")
+        await export.login_bankid(client, "se")
+        await client.close()
+    finally:
+        net.disable()
+    assert client.session_token == "tok" and client.client_id == "NEXT"
+    out = capsys.readouterr().out
+    assert "Scanned; approve" in out and "Logged in." in out
+    assert ("POST", "www.nordnet.se", "/nnxapi/authentication/v2/sessions") in seen
