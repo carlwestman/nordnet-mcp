@@ -83,6 +83,8 @@ import httpx
 import qrcode
 from mcp import types
 
+from nordnet_mcp import net
+
 API_HOST = "https://api.prod.nntech.io"
 VIEW_URI = "ui://nordnet-mcp/auth"
 ORDER_TTL_SECONDS = 100  # matches Nordnet's own web login timeout
@@ -146,7 +148,7 @@ async def _start_order() -> dict:
 async def _start_order_locked() -> dict:
     global _pending
 
-    async with httpx.AsyncClient() as http:
+    async with net.client() as http:
         resp = await http.get(f"{API_HOST}/authentication/v1/methods/luna/start")
         resp.raise_for_status()
         data = resp.json()
@@ -193,7 +195,7 @@ async def _poll_once_locked(ignore_local_ttl: bool = False) -> dict:
 
     www_host = f"https://www.nordnet.{_market}"
 
-    async with httpx.AsyncClient() as http:
+    async with net.client() as http:
         poll_resp = await http.post(
             f"{API_HOST}/authentication/v1/methods/luna/poll",
             json={"signingNonce": order["signing_nonce"]},
@@ -421,7 +423,7 @@ async def _verify_session(token: str) -> bool:
     returns 200 with hasOnpremSession true/false rather than erroring on a
     dead token, so the boolean in the body - not the HTTP status - is what
     actually answers that question."""
-    async with httpx.AsyncClient() as http:
+    async with net.client() as http:
         resp = await http.get(
             f"https://www.nordnet.{_market}/nnxapi/authentication/v2/sessions/verify",
             headers={
@@ -454,7 +456,7 @@ async def _fetch_ntag(token: str) -> str | None:
     environment (not tied to the specific login) and each call costs a full
     page load."""
     www_host = f"https://www.nordnet.{_market}"
-    async with httpx.AsyncClient(follow_redirects=True) as http:
+    async with net.client(follow_redirects=True) as http:
         resp = await http.get(
             f"{www_host}/",
             headers={
@@ -481,7 +483,7 @@ async def _create_nnapi_session(token: str) -> None:
     API, this 500s without it regardless of anything else about the request
     - is `client-id: NEXT`."""
     www_host = f"https://www.nordnet.{_market}"
-    async with httpx.AsyncClient() as http:
+    async with net.client() as http:
         resp = await http.post(
             f"{www_host}/api/2/authentication/nnx-session/login",
             headers={
@@ -507,7 +509,7 @@ async def _create_authorization_token(token: str) -> None:
     so its exact purpose is still a theory. The JWT this returns isn't used
     for anything here; only the side effect of calling it matters, if the
     theory holds."""
-    async with httpx.AsyncClient() as http:
+    async with net.client() as http:
         await http.post(
             f"https://www.nordnet.{_market}/nnxapi/authorization/v1/tokens",
             headers={

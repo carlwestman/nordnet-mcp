@@ -2,6 +2,8 @@ import base64
 
 import httpx
 
+from nordnet_mcp import net
+
 
 class SessionExpiredError(Exception):
     pass
@@ -17,7 +19,7 @@ class NordnetClient:
         self.base_url = f"https://{host}/api/2"
         self.session_token = session_token
         self.client_id = client_id
-        self._client = httpx.AsyncClient()
+        self._client = net.client()
 
     def _auth_header(self) -> dict:
         token = self.session_token or ""

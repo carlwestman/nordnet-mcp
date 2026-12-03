@@ -241,6 +241,41 @@ setup](#mcp-client-setup) above instead.
   supporting hosts, or ASCII art otherwise
 - `nordnet_login_poll` — app-only, polls a pending login and finishes it once approved
 
+## Transaction export (`nordnet-export`)
+
+A standalone command, separate from the MCP server, that downloads your
+transaction history and holdings into the same file layouts as Nordnet's
+own web exports, so tools built for those files read the output unchanged.
+
+```bash
+uv run nordnet-export --out ./exports/2026-12-04 --from 2026-11-01
+uv run nordnet-export --out ./exports/full --full
+uv run nordnet-export --out ./exports/2026-12-04 --after-latest-in ./exports   # 35-day overlap with the last export
+```
+
+It shows a QR code in the terminal; scan it with the Nordnet app. Then it
+fetches every account's transactions (from Nordnet's
+`transaction-and-notes/v2/transactions/page`, the endpoint behind the web's
+Transaktioner page) and every depot's positions, writes:
+
+- `transactions-and-notes-export.csv`: the 30-column web export layout
+  (UTF-16 LE with BOM, tab-separated, Swedish decimal commas). `Id` is
+  Nordnet's back-office transaction id, the same value the web export uses,
+  so overlapping downloads de-duplicate. `Resultat` and `Totalt antal` are
+  not available from the API and stay blank.
+- `aktier_kontonummer-<account number>_<date>.csv` per depot: the web
+  holdings layout, funds included.
+
+and exits. Security properties:
+
+- The session token is kept in memory only and dropped at exit; no keepalive.
+- An allowlist of method, host and path rejects every request the export
+  does not need (no orders, no trading endpoints) before it is sent.
+- Terminal output masks account numbers to their last three digits.
+- It refuses a non-empty output folder, and refuses to run inside an AI
+  coding-agent session (`CLAUDECODE` set), so raw rows never pass through
+  an agent transcript.
+
 ## Development
 
 ```bash
